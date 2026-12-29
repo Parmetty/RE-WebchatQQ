@@ -8,6 +8,7 @@ import (
 	"html"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -320,8 +321,9 @@ func legacyChatURL(typ, id, name string) string {
 func legacyListHTML(groups, friends []map[string]any, q string) string {
 	var b strings.Builder
 	b.WriteString(legacyHeader("QQWeb 极简版"))
-	b.WriteString(`<h1>QQWeb 极简版</h1>`)
+	b.WriteString(`<h1>QQWeb 极简版</h1><div class="bar"><a class="btn small gray" href="/legacy/settings">设置</a> <a class="btn small gray" href="/legacy/customfaces">收藏表情</a> <a class="btn small gray" href="/legacy/logout">退出</a></div>`)
 	b.WriteString(`<form method="get" action="/legacy"><input name="q" value="` + legacyEscape(q) + `" placeholder="搜索群 / 好友"><button type="submit">搜索</button></form>`)
+	pins, muted := legacyReadSets()
 	needle := strings.ToLower(strings.TrimSpace(q))
 	filter := func(items []map[string]any, typ string) []map[string]any {
 		out := []map[string]any{}
@@ -346,7 +348,7 @@ func legacyListHTML(groups, friends []map[string]any, q string) string {
 		for _, it := range groups {
 			id := legacyItemID(it, "group")
 			name := legacyItemName(it, "group")
-			b.WriteString(`<a class="row" href="` + legacyEscape(legacyChatURL("group", id, name)) + `"><span class="name">` + legacyEscape(name) + `</span><br><span class="sub">` + legacyEscape(legacyItemSub(it, "group")) + `</span></a>`)
+			b.WriteString(legacyRowHTML("group", id, name, legacyItemSub(it, "group"), pins, muted, q))
 		}
 	}
 	b.WriteString(`</div><h2>好友</h2><div class="card">`)
@@ -356,7 +358,7 @@ func legacyListHTML(groups, friends []map[string]any, q string) string {
 		for _, it := range friends {
 			id := legacyItemID(it, "private")
 			name := legacyItemName(it, "private")
-			b.WriteString(`<a class="row" href="` + legacyEscape(legacyChatURL("private", id, name)) + `"><span class="name">` + legacyEscape(name) + `</span><br><span class="sub">` + legacyEscape(legacyItemSub(it, "private")) + `</span></a>`)
+			b.WriteString(legacyRowHTML("private", id, name, legacyItemSub(it, "private"), pins, muted, q))
 		}
 	}
 	b.WriteString(`</div>` + legacyFooter())
@@ -511,11 +513,28 @@ func legacySegmentHTML(seg map[string]any) string {
 	}
 }
 
-func legacyChatHTML(typ, id, name string, msgs []map[string]any, selfID string) string {
+func legacyChatHTMLFull(typ, id, name string, msgs []map[string]any, selfID, replyID, replyName string) string {
 	var b strings.Builder
 	b.WriteString(legacyHeader(name))
 	b.WriteString(`<a class="back" href="/legacy">&lt; 会话列表</a>`)
 	b.WriteString(`<h1>` + legacyEscape(name) + `</h1>`)
+	pins, muted := legacyReadSets()
+	key := typ + ":" + id
+	b.WriteString(`<div class="bar"><a class="btn small gray" href="` + legacyEscape(legacyChatURL(typ, id, name)) + `">刷新</a>`)
+	if typ == "group" {
+		b.WriteString(` <a class="btn small gray" href="/legacy/members?type=` + url.QueryEscape(typ) + `&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `">群成员 / 管理</a>`)
+	}
+	if !pins[key] {
+		b.WriteString(` <a class="btn small gray" href="/legacy/sets?action=pin&type=` + url.QueryEscape(typ) + `&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `">置顶</a>`)
+	} else {
+		b.WriteString(` <a class="btn small gray" href="/legacy/sets?action=unpin&type=` + url.QueryEscape(typ) + `&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `">取消置顶</a>`)
+	}
+	if !muted[key] {
+		b.WriteString(` <a class="btn small gray" href="/legacy/sets?action=mute&type=` + url.QueryEscape(typ) + `&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `">免打扰</a>`)
+	} else {
+		b.WriteString(` <a class="btn small gray" href="/legacy/sets?action=unmute&type=` + url.QueryEscape(typ) + `&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `">取消免打扰</a>`)
+	}
+	b.WriteString(`</div>`)
 	if len(msgs) == 0 {
 		b.WriteString(`<div class="empty">暂无消息</div>`)
 	}
@@ -525,13 +544,39 @@ func legacyChatHTML(typ, id, name string, msgs []map[string]any, selfID string) 
 		if self {
 			cls += " me"
 		}
-		b.WriteString(`<div class="` + cls + `"><div class="meta">` + legacyEscape(legacyMsgSender(raw)) + ` · ` + legacyEscape(legacyTime(legacyAnyInt64(raw["time"]))) + `</div><div class="body">` + legacyMessageHTML(raw) + `</div></div>`)
+		mid := legacyMapString(raw, "message_id")
+		midNum := fmt.Sprint(raw["message_id"])
+		if mid == "" {
+			mid = midNum
+		}
+		replyName := legacyMsgSender(raw)
+		b.WriteString(`<div class="` + cls + `"><div class="meta">` + legacyEscape(legacyMsgSender(raw)) + ` · ` + legacyEscape(legacyTime(legacyAnyInt64(raw["time"]))) + `</div><div class="body">` + legacyMessageHTMLFull(raw, msgs) + `</div>`)
+		b.WriteString(`<div class="acts">`)
+		chatURL := legacyChatURL(typ, id, name)
+		b.WriteString(`<a class="btn small gray" href="` + chatURL + `&reply_id=` + url.QueryEscape(mid) + `&reply_name=` + url.QueryEscape(replyName) + `#send">引用</a>`)
+		if typ == "group" {
+			b.WriteString(` <a class="btn small gray" href="/legacy/action?action=group_poke&type=group&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `&user_id=` + url.QueryEscape(legacyMapString(raw, "user_id")) + `&back=` + url.QueryEscape(chatURL) + `">戳一戳</a>`)
+		} else {
+			b.WriteString(` <a class="btn small gray" href="/legacy/action?action=friend_poke&type=private&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `&user_id=` + url.QueryEscape(id) + `&back=` + url.QueryEscape(chatURL) + `">戳一戳</a>`)
+		}
+		if self {
+			b.WriteString(` <a class="btn small red" href="/legacy/delete?type=` + url.QueryEscape(typ) + `&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `&message_id=` + url.QueryEscape(mid) + `&back=` + url.QueryEscape(chatURL) + `" onclick="return confirm('撤回这条消息？')">撤回</a>`)
+		}
+		b.WriteString(`</div></div>`)
 	}
-	b.WriteString(`<form method="post" action="/legacy/send"><input type="hidden" name="type" value="` + legacyEscape(typ) + `"><input type="hidden" name="id" value="` + legacyEscape(id) + `"><input type="hidden" name="name" value="` + legacyEscape(name) + `"><textarea name="text" rows="3" required></textarea><button type="submit">发送</button></form>`)
+	b.WriteString(`<div id="send" class="card">`)
+	if replyID != "" {
+		b.WriteString(`<div class="bar">引用回复 ` + legacyEscape(replyName) + ` <a class="btn small gray" href="` + legacyChatURL(typ, id, name) + `">取消</a></div>`)
+	}
+	b.WriteString(`<form method="post" action="/legacy/send"><input type="hidden" name="type" value="` + legacyEscape(typ) + `"><input type="hidden" name="id" value="` + legacyEscape(id) + `"><input type="hidden" name="name" value="` + legacyEscape(name) + `">`)
+	if replyID != "" {
+		b.WriteString(`<input type="hidden" name="reply_id" value="` + legacyEscape(replyID) + `">`)
+	}
+	b.WriteString(`<textarea name="text" rows="3" required></textarea><button class="block" type="submit">发送</button></form>`)
+	b.WriteString(`<div class="hint"><a href="/legacy/customfaces?type=` + url.QueryEscape(typ) + `&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `">收藏表情</a> · <a href="/legacy/settings">设置</a></div>`)
 	b.WriteString(legacyFooter())
 	return b.String()
 }
-
 func legacyChat(w http.ResponseWriter, r *http.Request) {
 	if !legacyRequireAuth(w, r) {
 		return
@@ -549,7 +594,7 @@ func legacyChat(w http.ResponseWriter, r *http.Request) {
 		legacyErrPage(w, r, "消息加载失败", err.Error(), "/legacy")
 		return
 	}
-	legacyWriteHTML(w, legacyChatHTML(typ, id, name, msgs, selfID))
+	legacyWriteHTML(w, legacyChatHTMLFull(typ, id, name, msgs, selfID, r.URL.Query().Get("reply_id"), r.URL.Query().Get("reply_name")))
 }
 
 func legacySend(w http.ResponseWriter, r *http.Request) {
@@ -595,7 +640,18 @@ func legacySend(w http.ResponseWriter, r *http.Request) {
 		UserID  uint64      `json:"user_id,omitempty"`
 		Message []legacySeg `json:"message"`
 	}
-	req := legacySendReq{Message: []legacySeg{{Type: "text", Data: map[string]string{"text": text}}}}
+	segs := []legacySeg{}
+	if rid := strings.TrimSpace(r.FormValue("reply_id")); rid != "" {
+		segs = append(segs, legacySeg{Type: "reply", Data: map[string]string{"id": rid}})
+	}
+	for _, at := range strings.Split(r.FormValue("at_qq"), ",") {
+		at = strings.TrimSpace(at)
+		if at != "" {
+			segs = append(segs, legacySeg{Type: "at", Data: map[string]string{"qq": at}})
+		}
+	}
+	segs = append(segs, legacySeg{Type: "text", Data: map[string]string{"text": text}})
+	req := legacySendReq{Message: segs}
 	action := "send_private_msg"
 	if typ == "group" {
 		req.GroupID = n
@@ -611,4 +667,576 @@ func legacySend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, legacyChatURL(typ, id, name), http.StatusSeeOther)
+}
+
+/* ---------------- legacy 完整功能扩展 ---------------- */
+
+func legacyDataRaw(raw []byte) json.RawMessage {
+	var resp struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if legacyDecode(raw, &resp) != nil {
+		return nil
+	}
+	return resp.Data
+}
+func legacyDataArrayFrom(raw json.RawMessage) []map[string]any {
+	var arr []map[string]any
+	if legacyDecode(raw, &arr) == nil {
+		return arr
+	}
+	return nil
+}
+func legacyCallJSON(ctx context.Context, action string, v any) (json.RawMessage, error) {
+	b, _ := json.Marshal(v)
+	raw, err := legacyCallRaw(ctx, action, b)
+	if err != nil {
+		return nil, err
+	}
+	return legacyDataRaw(raw), nil
+}
+func legacyReadSets() (map[string]bool, map[string]bool) {
+	pins, muted := map[string]bool{}, map[string]bool{}
+	b, err := os.ReadFile(setsFile())
+	if err == nil {
+		var j struct {
+			Pins  []string `json:"pins"`
+			Muted []string `json:"muted"`
+		}
+		if json.Unmarshal(b, &j) == nil {
+			for _, x := range j.Pins {
+				pins[x] = true
+			}
+			for _, x := range j.Muted {
+				muted[x] = true
+			}
+		}
+	}
+	return pins, muted
+}
+func legacyWriteSets(pins, muted map[string]bool) {
+	p, m := []string{}, []string{}
+	for x := range pins {
+		p = append(p, x)
+	}
+	for x := range muted {
+		m = append(m, x)
+	}
+	b, _ := json.Marshal(map[string]any{"pins": p, "muted": m})
+	setsMu.Lock()
+	defer setsMu.Unlock()
+	_ = os.WriteFile(setsFile(), b, 0o600)
+}
+func legacySafeBack(s, def string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "/legacy") {
+		return s
+	}
+	return def
+}
+
+func legacyMessageText(raw map[string]any) string {
+	var out []string
+	if segs, ok := raw["message"].([]any); ok {
+		for _, s := range segs {
+			if seg, ok := s.(map[string]any); ok {
+				out = append(out, legacySegmentText(seg))
+			}
+		}
+	}
+	if len(out) == 0 {
+		return legacyMapString(raw, "raw_message")
+	}
+	return strings.Join(out, "")
+}
+func legacySegmentText(seg map[string]any) string {
+	t := legacyMapString(seg, "type")
+	data, _ := seg["data"].(map[string]any)
+	switch t {
+	case "text":
+		return legacyMapString(data, "text")
+	case "at":
+		n := legacyMapString(data, "name")
+		if n == "" {
+			n = legacyMapString(data, "qq")
+		}
+		return "[@" + n + "]"
+	case "image":
+		return "[图片]"
+	case "mface":
+		return "[动画表情]"
+	case "face":
+		return "[表情]"
+	case "record":
+		return "[语音]"
+	case "video":
+		return "[视频]"
+	case "file":
+		return "[文件]"
+	case "reply":
+		return "[回复]"
+	case "forward", "node":
+		return "[聊天记录]"
+	case "json", "xml":
+		return "[卡片消息]"
+	default:
+		return legacyMapString(data, "text")
+	}
+}
+func legacyQuoteText(id string, msgs []map[string]any) string {
+	for _, m := range msgs {
+		if id != "" && fmt.Sprint(m["message_id"]) == id {
+			return legacyMsgSender(m) + "：" + legacyMessageText(m)
+		}
+	}
+	if id == "" {
+		return "回复"
+	}
+	return "回复消息 #" + id
+}
+func legacyMessageHTMLFull(raw map[string]any, msgs []map[string]any) string {
+	segs, ok := raw["message"].([]any)
+	if !ok {
+		segs, _ = raw["message_chain"].([]any)
+	}
+	if len(segs) == 0 {
+		return legacyEscape(legacyMessageText(raw))
+	}
+	var b strings.Builder
+	for _, sAny := range segs {
+		seg, ok := sAny.(map[string]any)
+		if !ok {
+			continue
+		}
+		t := legacyMapString(seg, "type")
+		data, _ := seg["data"].(map[string]any)
+		switch t {
+		case "reply":
+			b.WriteString(`<div class="reply">回复 ` + legacyEscape(legacyQuoteText(legacyMapString(data, "id"), msgs)) + `</div>`)
+		case "text":
+			b.WriteString(legacyEscape(legacyMapString(data, "text")))
+		case "at":
+			n := legacyMapString(data, "name")
+			if n == "" {
+				n = legacyMapString(data, "qq")
+			}
+			b.WriteString(`<span class="pill">@` + legacyEscape(n) + `</span>`)
+		case "image":
+			u := legacyMapString(data, "url")
+			if u == "" {
+				u = legacyMapString(data, "file")
+			}
+			if strings.HasPrefix(u, "http") {
+				b.WriteString(`<img src="/media?u=` + url.QueryEscape(u) + `" alt="图片">`)
+			} else {
+				b.WriteString("[图片]")
+			}
+		case "mface":
+			u := legacyMapString(data, "url")
+			if strings.HasPrefix(u, "http") {
+				b.WriteString(`<img src="/media?u=` + url.QueryEscape(u) + `" alt="动画表情">`)
+			} else {
+				b.WriteString("[动画表情]")
+			}
+		case "face":
+			b.WriteString(`<span class="pill">表情 ` + legacyEscape(legacyMapString(data, "id")) + `</span>`)
+		case "record":
+			b.WriteString("[语音]")
+		case "video":
+			u := legacyMapString(data, "url")
+			if u == "" {
+				u = legacyMapString(data, "file")
+			}
+			if strings.HasPrefix(u, "http") {
+				b.WriteString(`<a href="/media?u=` + url.QueryEscape(u) + `">视频</a>`)
+			} else {
+				b.WriteString("[视频]")
+			}
+		case "file":
+			b.WriteString("[文件 " + legacyEscape(legacyMapString(data, "name")) + "]")
+		case "forward", "node":
+			b.WriteString("[聊天记录]")
+		case "json", "xml":
+			b.WriteString("[卡片消息]")
+		default:
+			b.WriteString(legacyEscape(legacyMapString(data, "text")))
+		}
+	}
+	return b.String()
+}
+
+/* ---------------- legacy 扩展功能 ---------------- */
+
+func legacyMembersHTML(typ, id, name, selfID, myrole, flash string, members []map[string]any) string {
+	var b strings.Builder
+	b.WriteString(legacyHeader(name + " · 群成员"))
+	b.WriteString(`<a class="back" href="` + legacyEscape(legacyChatURL(typ, id, name)) + `">&lt; 返回聊天</a><h1>` + legacyEscape(name) + ` · 群成员</h1>`)
+	if flash != "" {
+		b.WriteString(`<div class="bar">` + legacyEscape(flash) + `</div>`)
+	}
+	if len(members) == 0 {
+		b.WriteString(`<div class="empty">暂无成员</div>`)
+	}
+	for _, m := range members {
+		uid := legacyMapString(m, "user_id")
+		card := legacyMapString(m, "card")
+		if card == "" {
+			card = legacyMapString(m, "nickname")
+		}
+		role := legacyMapString(m, "role")
+		b.WriteString(`<div class="card"><b>` + legacyEscape(card) + `</b> <span class="meta">QQ ` + legacyEscape(uid) + `</span>`)
+		if role == "owner" {
+			b.WriteString(` <span class="pill">群主</span>`)
+		} else if role == "admin" {
+			b.WriteString(` <span class="pill">管理员</span>`)
+		}
+		b.WriteString(`<br><a class="btn small gray" href="/legacy/action?action=group_poke&type=group&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `&user_id=` + url.QueryEscape(uid) + `">戳一戳</a> `)
+		if uid != selfID && (myrole == "owner" || myrole == "admin") {
+			b.WriteString(`<a class="btn small gray" href="/legacy/action?action=set_group_ban&duration=600&type=group&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `&user_id=` + url.QueryEscape(uid) + `">禁言10分</a> <a class="btn small gray" href="/legacy/action?action=set_group_ban&duration=0&type=group&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `&user_id=` + url.QueryEscape(uid) + `">解除禁言</a> `)
+			if myrole == "owner" {
+				b.WriteString(`<a class="btn small gray" href="/legacy/action?action=set_group_admin&enable=true&type=group&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `&user_id=` + url.QueryEscape(uid) + `">设为管理员</a> <a class="btn small gray" href="/legacy/action?action=set_group_admin&enable=false&type=group&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `&user_id=` + url.QueryEscape(uid) + `">取消管理员</a> <a class="btn small red" href="/legacy/action?action=set_group_kick&type=group&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `&user_id=` + url.QueryEscape(uid) + `">移出本群</a> `)
+			}
+		}
+		b.WriteString(`</div>`)
+	}
+	b.WriteString(legacyFooter())
+	return b.String()
+}
+func legacyMembers(w http.ResponseWriter, r *http.Request) {
+	if !legacyRequireAuth(w, r) {
+		return
+	}
+	typ, id, name, err := legacyConvParams(r)
+	if err != nil {
+		legacyErrPage(w, r, "参数错误", err.Error(), "/legacy")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	var gid uint64
+	gid, _ = strconv.ParseUint(id, 10, 64)
+	raw, err := legacyCallJSON(ctx, "get_group_member_list", map[string]any{"group_id": gid})
+	if err != nil {
+		legacyErrPage(w, r, "成员加载失败", err.Error(), legacyChatURL(typ, id, name))
+		return
+	}
+	members := legacyDataArrayFrom(raw)
+	selfID := legacySelfID(ctx)
+	myrole := ""
+	for _, m := range members {
+		if legacyMapString(m, "user_id") == selfID {
+			myrole = legacyMapString(m, "role")
+			break
+		}
+	}
+	legacyWriteHTML(w, legacyMembersHTML(typ, id, name, selfID, myrole, "", members))
+}
+func legacyAction(w http.ResponseWriter, r *http.Request) {
+	if !legacyRequireAuth(w, r) {
+		return
+	}
+	typ, id, name, err := legacyConvParams(r)
+	if err != nil {
+		legacyErrPage(w, r, "参数错误", err.Error(), "/legacy")
+		return
+	}
+	action := strings.TrimSpace(r.FormValue("action"))
+	uid := strings.TrimSpace(r.FormValue("user_id"))
+	back := legacySafeBack(r.FormValue("back"), legacyChatURL(typ, id, name))
+	var n uint64
+	n, _ = strconv.ParseUint(id, 10, 64)
+	var payload map[string]any
+	switch action {
+	case "group_poke":
+		payload = map[string]any{"group_id": n, "user_id": uid}
+	case "friend_poke":
+		payload = map[string]any{"user_id": n, "target_id": n}
+	case "set_group_ban":
+		dur, _ := strconv.ParseInt(r.FormValue("duration"), 10, 64)
+		payload = map[string]any{"group_id": n, "user_id": uid, "duration": dur}
+	case "set_group_admin":
+		payload = map[string]any{"group_id": n, "user_id": uid, "enable": strings.TrimSpace(r.FormValue("enable")) == "true"}
+	case "set_group_kick":
+		payload = map[string]any{"group_id": n, "user_id": uid}
+	case "set_group_card":
+		payload = map[string]any{"group_id": n, "user_id": uid, "card": r.FormValue("card")}
+	default:
+		legacyErrPage(w, r, "操作失败", "不支持的动作", back)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := legacyCallJSON(ctx, action, payload); err != nil {
+		legacyErrPage(w, r, "操作失败", err.Error(), back)
+		return
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+func legacyDelete(w http.ResponseWriter, r *http.Request) {
+	if !legacyRequireAuth(w, r) {
+		return
+	}
+	typ, id, name, err := legacyConvParams(r)
+	if err != nil {
+		legacyErrPage(w, r, "参数错误", err.Error(), "/legacy")
+		return
+	}
+	mid := strings.TrimSpace(r.URL.Query().Get("message_id"))
+	back := legacyChatURL(typ, id, name)
+	if mid == "" {
+		legacyErrPage(w, r, "撤回失败", "缺少 message_id", back)
+		return
+	}
+	var payload any = map[string]any{"message_id": mid}
+	if n, e := strconv.ParseInt(mid, 10, 64); e == nil {
+		payload = map[string]any{"message_id": n}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	if _, err := legacyCallJSON(ctx, "delete_msg", payload); err != nil {
+		legacyErrPage(w, r, "撤回失败", err.Error(), back)
+		return
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+func legacySets(w http.ResponseWriter, r *http.Request) {
+	if !legacyRequireAuth(w, r) {
+		return
+	}
+	typ, id, name, err := legacyConvParams(r)
+	if err != nil {
+		legacyErrPage(w, r, "参数错误", err.Error(), "/legacy")
+		return
+	}
+	key := typ + ":" + id
+	pins, muted := legacyReadSets()
+	act := r.URL.Query().Get("action")
+	switch act {
+	case "pin":
+		pins[key] = true
+	case "unpin":
+		delete(pins, key)
+	case "mute":
+		muted[key] = true
+	case "unmute":
+		delete(muted, key)
+	}
+	legacyWriteSets(pins, muted)
+	http.Redirect(w, r, legacyChatURL(typ, id, name), http.StatusSeeOther)
+}
+func legacyCustomFaces(w http.ResponseWriter, r *http.Request) {
+	if !legacyRequireAuth(w, r) {
+		return
+	}
+	typ, id, name, _ := legacyConvParams(r)
+	back := "/legacy"
+	if typ != "" {
+		back = legacyChatURL(typ, id, name)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	raw, err := legacyCallJSON(ctx, "fetch_custom_face_detail", map[string]any{"count": 500})
+	if err != nil {
+		legacyErrPage(w, r, "表情加载失败", err.Error(), back)
+		return
+	}
+	faces := legacyDataArrayFrom(raw)
+	var b strings.Builder
+	b.WriteString(legacyHeader("收藏表情"))
+	b.WriteString(`<a class="back" href="` + legacyEscape(back) + `">&lt; 返回</a><h1>收藏表情（` + strconv.Itoa(len(faces)) + `）</h1>`)
+	if len(faces) == 0 {
+		b.WriteString(`<div class="empty">没有收藏表情</div>`)
+	}
+	b.WriteString(`<div class="grid">`)
+	for _, f := range faces {
+		u := legacyMapString(f, "url")
+		if u == "" {
+			continue
+		}
+		desc := legacyMapString(f, "desc")
+		eid := legacyMapString(f, "emoji_id")
+		b.WriteString(`<div class="card" style="width:150px;text-align:center"><img src="/media?u=` + url.QueryEscape(u) + `" style="max-width:120px;max-height:120px"><br><span class="meta">` + legacyEscape(desc) + `</span><br>`)
+		if typ != "" {
+			b.WriteString(`<a class="btn small" href="/legacy/sendface?type=` + url.QueryEscape(typ) + `&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name) + `&url=` + url.QueryEscape(u) + `">发送</a> `)
+		}
+		b.WriteString(`<a class="btn small gray" href="/legacy/faceaction?action=move_custom_face_to_front&emoji_id=` + url.QueryEscape(eid) + `&back=` + url.QueryEscape(r.URL.RequestURI()) + `">置前</a> <a class="btn small red" href="/legacy/faceaction?action=delete_custom_face&emoji_id=` + url.QueryEscape(eid) + `&back=` + url.QueryEscape(r.URL.RequestURI()) + `">删除</a></div>`)
+	}
+	b.WriteString(`</div>` + legacyFooter())
+	legacyWriteHTML(w, b.String())
+}
+func legacySendFace(w http.ResponseWriter, r *http.Request) {
+	if !legacyRequireAuth(w, r) {
+		return
+	}
+	typ, id, name, err := legacyConvParams(r)
+	if err != nil {
+		legacyErrPage(w, r, "参数错误", err.Error(), "/legacy")
+		return
+	}
+	u := strings.TrimSpace(r.URL.Query().Get("url"))
+	back := legacyChatURL(typ, id, name)
+	if u == "" {
+		legacyErrPage(w, r, "发送失败", "缺少表情地址", back)
+		return
+	}
+	var n uint64
+	n, _ = strconv.ParseUint(id, 10, 64)
+	req := map[string]any{"message": []map[string]any{{"type": "image", "data": map[string]any{"file": u, "summary": "[动画表情]"}}}}
+	action := "send_private_msg"
+	if typ == "group" {
+		req["group_id"] = n
+		action = "send_group_msg"
+	} else {
+		req["user_id"] = n
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if _, err := legacyCallJSON(ctx, action, req); err != nil {
+		legacyErrPage(w, r, "发送失败", err.Error(), back)
+		return
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+func legacyFaceAction(w http.ResponseWriter, r *http.Request) {
+	if !legacyRequireAuth(w, r) {
+		return
+	}
+	action := strings.TrimSpace(r.URL.Query().Get("action"))
+	if action != "delete_custom_face" && action != "move_custom_face_to_front" {
+		legacyErrPage(w, r, "操作失败", "不支持的动作", "/legacy")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	if _, err := legacyCallJSON(ctx, action, map[string]any{"emoji_id": strings.TrimSpace(r.URL.Query().Get("emoji_id"))}); err != nil {
+		legacyErrPage(w, r, "操作失败", err.Error(), "/legacy")
+		return
+	}
+	back := legacySafeBack(r.URL.Query().Get("back"), "/legacy")
+	http.Redirect(w, r, back, http.StatusSeeOther)
+}
+func legacySettingsHTML(pairCode string, ttl int, selfID, selfName, msg string) string {
+	var b strings.Builder
+	b.WriteString(legacyHeader("设置"))
+	b.WriteString(`<a class="back" href="/legacy">&lt; 会话列表</a><h1>设置</h1>`)
+	if msg != "" {
+		b.WriteString(`<div class="bar">` + legacyEscape(msg) + `</div>`)
+	}
+	if selfID != "" {
+		b.WriteString(`<div class="bar">当前账号：` + legacyEscape(selfName) + ` <span class="meta">QQ ` + legacyEscape(selfID) + `</span></div>`)
+	}
+	b.WriteString(`<div class="card"><h3>配对码</h3><div class="meta">`)
+	if pairCode != "" {
+		b.WriteString(legacyEscape(pairCode) + `（剩余 ` + strconv.Itoa(ttl) + ` 秒）`)
+	} else {
+		b.WriteString(`已过期`)
+	}
+	b.WriteString(`</div></div>`)
+	b.WriteString(`<div class="card"><h3>访问令牌</h3><form method="post" action="/legacy/settings"><input type="hidden" name="op" value="token"><input type="password" name="current" placeholder="当前访问令牌"><input type="password" name="next" placeholder="新令牌（至少 12 位）"><button class="block" type="submit">修改访问令牌</button></form></div>`)
+	b.WriteString(`<div class="card"><a class="btn gray" href="/legacy/settings?op=rotate">生成新配对码</a> <a class="btn red" href="/legacy/settings?op=logoutall">退出其他设备</a></div>`)
+	b.WriteString(`<div class="card"><div class="meta">极简版使用纯 HTML 表单和服务端跳转，兼容旧浏览器内核。</div></div>` + legacyFooter())
+	return b.String()
+}
+func legacySettings(w http.ResponseWriter, r *http.Request) {
+	if !legacyRequireAuth(w, r) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	selfID := legacySelfID(ctx)
+	selfName := ""
+	if me, err := backend.Probe(ctx); err == nil {
+		selfName = legacyMapString(me, "nickname")
+	}
+	msg := ""
+	if r.Method == http.MethodPost {
+		_ = r.ParseForm()
+		if r.FormValue("op") == "token" {
+			cur := strings.TrimSpace(r.FormValue("current"))
+			next := strings.TrimSpace(r.FormValue("next"))
+			if !verifyAccessToken(cur) {
+				msg = "当前访问令牌不正确"
+			} else if len(next) < 12 || len(next) > 128 {
+				msg = "新令牌长度需为 12-128 位"
+			} else {
+				salt := randHex(16)
+				sum, err := pbkdf2Key(next, salt)
+				if err != nil {
+					msg = "令牌修改失败"
+				} else {
+					cfg.TokenSalt = salt
+					cfg.TokenHash = sum
+					saveConfig()
+					audit("token_change", "", clientIP(r), "")
+					msg = "令牌已修改"
+				}
+			}
+		}
+	}
+	if op := r.URL.Query().Get("op"); op != "" {
+		if op == "rotate" {
+			rotatePairCode(defaultPairTTL)
+			audit("paircode_rotate", "", clientIP(r), "")
+			http.Redirect(w, r, "/legacy/settings", http.StatusSeeOther)
+			return
+		}
+		if op == "logoutall" {
+			_, d := identity(r)
+			except := ""
+			if d != nil {
+				except = d.ID
+			}
+			logoutAll(except)
+			audit("logout_all", "", clientIP(r), except)
+			http.Redirect(w, r, "/legacy/settings", http.StatusSeeOther)
+			return
+		}
+	}
+	code, ttl := currentPairCode()
+	legacyWriteHTML(w, legacySettingsHTML(code, ttl, selfID, selfName, msg))
+}
+func legacyLogout(w http.ResponseWriter, r *http.Request) {
+	if c, err := r.Cookie(cookieName); err == nil {
+		revokeSession(hashSID(c.Value))
+	}
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	http.Redirect(w, r, "/legacy/pair", http.StatusSeeOther)
+}
+func legacyRowHTML(typ, id, name, sub string, pins, muted map[string]bool, q string) string {
+	key := typ + ":" + id
+	cls := "row"
+	if pins[key] {
+		cls += " pinned"
+	}
+	if muted[key] {
+		cls += " muted"
+	}
+	var b strings.Builder
+	b.WriteString(`<div class="` + cls + `"><a href="` + legacyEscape(legacyChatURL(typ, id, name)) + `"><span class="name">` + legacyEscape(name) + `</span><br><span class="sub">` + legacyEscape(sub))
+	if pins[key] {
+		b.WriteString(` <span class="pill">置顶</span>`)
+	}
+	if muted[key] {
+		b.WriteString(` <span class="pill">免打扰</span>`)
+	}
+	b.WriteString(`</span></a>`)
+	b.WriteString(`<br><a class="btn small gray" href="/legacy/sets?action=`)
+	if pins[key] {
+		b.WriteString("unpin")
+	} else {
+		b.WriteString("pin")
+	}
+	b.WriteString(`&type=` + url.QueryEscape(typ) + `&id=` + url.QueryEscape(id) + `&name=` + url.QueryEscape(name))
+	if q != "" {
+		b.WriteString(`&q=` + url.QueryEscape(q))
+	}
+	b.WriteString(`">`)
+	if pins[key] {
+		b.WriteString("取消置顶")
+	} else {
+		b.WriteString("置顶")
+	}
+	b.WriteString(`</a>`)
+	b.WriteString(`</div>`)
+	return b.String()
 }
