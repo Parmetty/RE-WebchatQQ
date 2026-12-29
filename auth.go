@@ -302,7 +302,18 @@ func createPairReq(code, token, name, ua, ip, fp, fpLegacy string) (*PairReq, er
 	if codeOK {
 		pairExpire = time.Now().Add(-time.Second)
 	}
-	req := &PairReq{ID: randID(8), Name: clip(name, 40), UA: clip(ua, 120), IP: ip, Created: time.Now().Unix(), Status: "pending", FP: fp, FPLegacy: fpLegacy}
+	// 有效配对码/访问令牌直接授权，不再等待主机确认。
+	dtok := randID(32)
+	d := Device{ID: randID(8), Name: clip(name, 40), UA: clip(ua, 120), IP: ip, Created: time.Now().Unix(), LastSeen: time.Now().Unix(), Scope: "full", TokenHash: hashSID(dtok), FP: fp}
+	if d.FP == "" {
+		d.FP = fpLegacy
+	}
+	if fpLegacy != "" && fpLegacy != d.FP {
+		d.FPAlt = append(d.FPAlt, fpLegacy)
+	}
+	devices = append(devices, d)
+	saveDevices()
+	req := &PairReq{ID: randID(8), Name: d.Name, UA: d.UA, IP: ip, Created: time.Now().Unix(), Status: "approved", DeviceID: d.ID, SID: newSessionLocked(d.ID, ip), DTok: dtok, FP: d.FP, FPLegacy: fpLegacy}
 	pairReqs[req.ID] = req
 	return req, nil
 }

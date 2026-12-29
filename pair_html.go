@@ -45,6 +45,7 @@ const pairHTML = `<!DOCTYPE html>
     <div class="dots"><i></i><i></i><i></i></div>
     <div>等待主机确认…</div>
   </div>
+  <div style="margin-top:14px;text-align:center"><a href="/legacy/pair" style="color:#8b8d93;font-size:12.5px">老设备 / 极简版入口</a></div>
 </div>
 <script src="/pair.js"></script>
 </body>

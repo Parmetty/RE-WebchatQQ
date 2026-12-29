@@ -27,7 +27,7 @@ import (
 //go:embed web
 var webFS embed.FS
 
-const version = "0.9.20"
+const version = "0.9.21"
 
 var startAt = time.Now()
 
@@ -715,6 +715,10 @@ func main() {
 	})
 
 	// 需要身份
+	mux.HandleFunc("/legacy/pair", legacyPair)
+	mux.HandleFunc("/legacy", legacyHome)
+	mux.HandleFunc("/legacy/chat", legacyChat)
+	mux.HandleFunc("/legacy/send", legacySend)
 	mux.HandleFunc("/healthz", requireAuth(health))
 	mux.HandleFunc("/api/pair/pending", requireAuth(pendingPairs))
 	mux.HandleFunc("/api/pair/approve", requireAuth(requireMutate(pairApprove)))
